@@ -58,6 +58,19 @@ def handler_extent(entries, handler, image_len):
     return others[0] if others else min(handler + 128, image_len)
 
 
+def predecessors(words, target):
+    """Every branch or jump in the image whose target is `target`."""
+    out = []
+    for i, w in enumerate(words):
+        if (w >> 16) == 0x8000 and (w & 0xFFFF) == target:
+            out.append((i, "abs"))
+        elif 0x90 <= (w >> 24) < 0xA0 and (w & 0xFFFF) >= 0x8000:
+            off = (w & 0xFFFF) - 0x10000
+            if i + off == target:
+                out.append((i, "rel%+d" % off))
+    return out
+
+
 def label_words(body, handler):
     """One label line per word; targets validated against the image length."""
     lines = []
@@ -89,16 +102,55 @@ def handler_regs(lines):
     return sorted(out)
 
 
+def label_range(words, start, end):
+    """A labelled raw dump of an address range, handler or not."""
+    lines = []
+    for i in range(start, min(end, len(words))):
+        w = words[i]
+        marks = []
+        if i + 1 < len(words) and (w, words[i + 1]) == IDIOM:
+            marks.append("idiom")
+        if (w >> 24) == 0xD8:
+            marks.append("d8 imm=0x%04x" % (w & 0xFFFF))
+        if (w >> 16) == 0x8000:
+            marks.append("abs-jump -> %d%s" % (w & 0xFFFF, " (self)" if (w & 0xFFFF) == i else ""))
+        elif 0x90 <= (w >> 24) < 0xA0 and (w & 0xFFFF) >= 0x8000:
+            off = (w & 0xFFFF) - 0x10000
+            marks.append("rel-branch %+d -> %d" % (off, i + off))
+        elif (w >> 24) in (0xCC, 0xCD, 0xCE):
+            marks.append("reg-write mm=0x%03x" % (w & 0xFFF))
+        elif (w >> 24) in (0xC4, 0xD4):
+            marks.append("index-family idx=0x%03x (write unvalidated)" % (w & 0xFFF))
+        lines.append("  [%4d] 0x%08x %s" % (i, w, "; ".join(marks)))
+    return lines
+
+
 def main(argv):
     pm4 = "--pm4" in argv
     args = [a for a in argv if a != "--pm4"]
-    if len(args) < 2:
-        print("usage: handler-report.py FIRMWARE KEY [KEY ...] [--pm4]",
-              file=sys.stderr)
+    rng = None
+    if "--range" in args:
+        i = args.index("--range")
+        rng = (int(args[i + 1], 0), int(args[i + 2], 0))
+        args = args[:i] + args[i + 3:]
+    pred = None
+    if "--predecessors" in args:
+        i = args.index("--predecessors")
+        pred = int(args[i + 1], 0)
+        args = args[:i] + args[i + 2:]
+    if len(args) < 1:
+        print("usage: handler-report.py FIRMWARE [KEY ...] [--pm4] "
+              "[--range A B] [--predecessors TGT]", file=sys.stderr)
         return 2
     fw, words = load_firmware(args[0])
     print("firmware %s: %d words, %d jump-table entries"
           % (args[0], len(words), len(fw["jt_entries"])))
+    if rng:
+        for line in label_range(words, rng[0], rng[1]):
+            print(line)
+    if pred is not None:
+        print("predecessors of %d: %s"
+              % (pred, predecessors(words, pred)[:20] or "none"))
     for arg in args[1:]:
         key = int(arg, 0)
         jkey, handler = resolve_key(fw, key if not pm4 else key)
