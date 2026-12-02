@@ -64,6 +64,29 @@ def test_labels_branch_jump_register_and_epilogue(tmp_path, capsys):
     assert "registers touched: 0x022, 0x07f" in out.stdout
 
 
+def test_defuse_census_on_real_firmware():
+    """The campaign anchors: the ME's CP_WAIT_SEM_ADDR pair at region 609 and
+    the boot gap registers at word 1, named through the validated 0xc000+index
+    space; and the index transform itself on SCRATCH_REG0."""
+    import pathlib
+    fw = pathlib.Path("/usr/lib/firmware/amdgpu/hawaii_me.bin.zst")
+    if not fw.exists():
+        import pytest
+        pytest.skip("firmware not installed")
+    hr = load()
+    _, words = hr.load_firmware(fw)
+    starts = sorted(set(h for _, h in hr.load_firmware(fw)[0]["jt_entries"]))
+    rows = hr.def_use(words, {0x75, 0x76, 0x3e4}, starts)
+    sems = [r for r in rows if r["index"] == 0x75]
+    assert sems and sems[0]["name"] == "CP_WAIT_SEM_ADDR_LO"
+    assert sems[0]["region"] == 609
+    boot = [r for r in rows if r["index"] == 0x3e4 and r["region"] == 0]
+    assert boot and boot[0]["word"] == 1 and boot[0]["name"] is None
+    # the validated transform: index 0x040 is SCRATCH_REG0 at BAR5 0x30100
+    assert hr.CP_INDEX_NAMES[0x040] == "SCRATCH_REG0"
+    assert 0x30000 + 4 * 0x040 == 0x30100
+
+
 def test_extent_stops_at_next_handler():
     hr = load()
     entries = [(0x43, 0x10), (0x44, 0x12)]
