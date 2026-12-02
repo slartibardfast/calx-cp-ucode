@@ -58,15 +58,26 @@ def handler_extent(entries, handler, image_len):
     return others[0] if others else min(handler + 128, image_len)
 
 
+def rel_target(i, w):
+    """Target of a 0x9x relative branch at word `i`: the signed offset applies
+    to the address after the instruction. Validated twice: the SURFACE_SYNC
+    handler's final branch lands on the dispatch top under this base, and the
+    PFP word 1416 branch lands on word 6, the post of the idle-pair at 2,
+    while the alternative (unshifted) base produces no predecessors for that
+    release site nor for the ME word 1832 ladder."""
+    off = (w & 0xFFFF) - 0x10000 if (w & 0xFFFF) >= 0x8000 else (w & 0xFFFF)
+    return i + 1 + off
+
+
 def predecessors(words, target):
     """Every branch or jump in the image whose target is `target`."""
     out = []
     for i, w in enumerate(words):
         if (w >> 16) == 0x8000 and (w & 0xFFFF) == target:
             out.append((i, "abs"))
-        elif 0x90 <= (w >> 24) < 0xA0 and (w & 0xFFFF) >= 0x8000:
-            off = (w & 0xFFFF) - 0x10000
-            if i + off == target:
+        elif 0x90 <= (w >> 24) < 0xA0:
+            off = (w & 0xFFFF) - 0x10000 if (w & 0xFFFF) >= 0x8000 else (w & 0xFFFF)
+            if off != 0 and rel_target(i, w) == target:
                 out.append((i, "rel%+d" % off))
     return out
 
@@ -84,7 +95,7 @@ def label_words(body, handler):
             marks.append("abs-jump -> %d" % (w & 0xFFFF))
         elif 0x90 <= (w >> 24) < 0xA0 and (w & 0xFFFF) >= 0x8000:
             off = (w & 0xFFFF) - 0x10000
-            marks.append("rel-branch %+d -> %d" % (off, handler + i + off))
+            marks.append("rel-branch %+d -> %d" % (off, handler + i + 1 + off))
         elif (w >> 24) in (0xCC, 0xCD, 0xCE, 0xD4, 0xC4):
             marks.append("reg-op mm=0x%03x" % (w & 0xFFF))
         lines.append("  [%+03d] 0x%08x %s" % (i, w, "; ".join(marks)))
@@ -114,15 +125,54 @@ def label_range(words, start, end):
             marks.append("d8 imm=0x%04x" % (w & 0xFFFF))
         if (w >> 16) == 0x8000:
             marks.append("abs-jump -> %d%s" % (w & 0xFFFF, " (self)" if (w & 0xFFFF) == i else ""))
-        elif 0x90 <= (w >> 24) < 0xA0 and (w & 0xFFFF) >= 0x8000:
-            off = (w & 0xFFFF) - 0x10000
-            marks.append("rel-branch %+d -> %d" % (off, i + off))
+        elif 0x90 <= (w >> 24) < 0xA0:
+            off = (w & 0xFFFF) - 0x10000 if (w & 0xFFFF) >= 0x8000 else (w & 0xFFFF)
+            marks.append("rel-branch %+d -> %d" % (off, rel_target(i, w)))
         elif (w >> 24) in (0xCC, 0xCD, 0xCE):
             marks.append("reg-write mm=0x%03x" % (w & 0xFFF))
         elif (w >> 24) in (0xC4, 0xD4):
             marks.append("index-family idx=0x%03x (write unvalidated)" % (w & 0xFFF))
         lines.append("  [%4d] 0x%08x %s" % (i, w, "; ".join(marks)))
     return lines
+
+
+def wait_gadgets(words):
+    """One row per (idiom-pair) wait gadget in the image.
+
+    The campaign-validated shape: an idiom pair, optionally followed within
+    three words by a one-word absolute self-jump (the trap), with release
+    arriving as branches landing past the trap. The PFP idle-pair at word 2
+    traps immediately (self-jump at 4; the release at 1416 lands two past the
+    trap, word 6, past the delay word 5); the ME release-area pair at 1826
+    has a write run between the pair and its trap at 1831, and its four-site
+    ladder lands directly on trap+1, word 1832. Columns: pair address, the
+    word before it (the condition-setter candidate), the word after the pair,
+    the trap position if any, and the predecessors of the trap, of the word
+    after the pair, and of trap+1. Row content is evidence; semantics are
+    read in the report, never asserted here."""
+    rows = []
+    for i in range(len(words) - 1):
+        if (words[i], words[i + 1]) != IDIOM:
+            continue
+        post = words[i + 2] if i + 2 < len(words) else None
+        trap = None
+        for k in (2, 3, 4, 5):
+            if i + k < len(words):
+                w = words[i + k]
+                if (w >> 16) == 0x8000 and (w & 0xFFFF) == i + k:
+                    trap = i + k
+                    break
+        past = trap + 1 if trap else None
+        rows.append({
+            "pair": i,
+            "pre": words[i - 1] if i > 0 else None,
+            "post": post,
+            "trap": trap,
+            "trap_preds": predecessors(words, trap) if trap is not None else [],
+            "past_preds": predecessors(words, past) if past is not None else [],
+            "post_preds": predecessors(words, i + 2) if trap is not None else [],
+        })
+    return rows
 
 
 def main(argv):
@@ -138,13 +188,25 @@ def main(argv):
         i = args.index("--predecessors")
         pred = int(args[i + 1], 0)
         args = args[:i] + args[i + 2:]
+    waits = "--waits" in args
+    args = [a for a in args if a != "--waits"]
     if len(args) < 1:
         print("usage: handler-report.py FIRMWARE [KEY ...] [--pm4] "
-              "[--range A B] [--predecessors TGT]", file=sys.stderr)
+              "[--range A B] [--predecessors TGT] [--waits]", file=sys.stderr)
         return 2
     fw, words = load_firmware(args[0])
     print("firmware %s: %d words, %d jump-table entries"
           % (args[0], len(words), len(fw["jt_entries"])))
+    if waits:
+        for g in wait_gadgets(words):
+            print("  pair %4d  pre 0x%08x  post 0x%08x  trap %s"
+                  "  preds(post) %s  preds(post+1) %s%s"
+                  % (g["pair"], g["pre"] or 0, g["post"] or 0,
+                     g["trap"] if g["trap"] is not None else "-",
+                     [p for p, _ in g["post_preds"]][:8],
+                     [p for p, _ in g["past_preds"]][:8],
+                     "  preds(trap) %s" % [p for p, _ in g["trap_preds"]][:8]
+                     if g["trap_preds"] else ""))
     if rng:
         for line in label_range(words, rng[0], rng[1]):
             print(line)

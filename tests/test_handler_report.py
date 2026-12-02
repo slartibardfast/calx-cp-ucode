@@ -47,7 +47,7 @@ def test_labels_branch_jump_register_and_epilogue(tmp_path, capsys):
     f = tmp_path / "fw.bin"
     body = [0xD8400021,
             0xC43C0022,
-            0x97C0FFFE,          # rel-branch -2 -> word 1
+            0x97C0FFFE,          # rel-branch -2 at 2 -> word 1 (PC+1 base)
             0xCC29C07F,          # reg-op mm=0x07f
             0x80000006,          # abs-jump -> 6
             0x00000000,
@@ -57,7 +57,7 @@ def test_labels_branch_jump_register_and_epilogue(tmp_path, capsys):
     out = subprocess.run([sys.executable, str(CALX / "handler-report.py"),
                           str(f), "0x430"], capture_output=True, text=True)
     assert out.returncode == 0, out.stderr
-    assert "rel-branch -2 -> 0" in out.stdout
+    assert "rel-branch -2 -> 1" in out.stdout
     assert "abs-jump -> 6" in out.stdout
     assert "reg-op mm=0x07f" in out.stdout
     assert "epilogue" in out.stdout
@@ -69,3 +69,64 @@ def test_extent_stops_at_next_handler():
     entries = [(0x43, 0x10), (0x44, 0x12)]
     assert hr.handler_extent(entries, 0x10, 100) == 0x12
     assert hr.handler_extent(entries, 0x12, 100) == min(0x12 + 128, 100)
+
+
+def test_wait_gadget_census_shapes():
+    hr = load()
+    # pair at 2, trap (self-jump) at 4, release branch at 6 landing past it
+    words = [0xCC0003EB, 0xCC0003EA,
+             0x7C408001, 0x88000000,
+             0x80000004,                      # self-jump trap at 4
+             0xCC800000,                      # word 5: past the trap
+             0x97C0FFFE,                      # rel-2 at 6 -> 6+1-2 = 5
+             0x00000000, 0x00000000, 0x00000000]
+    rows = hr.wait_gadgets(words)
+    assert len(rows) == 1
+    g = rows[0]
+    assert g["pair"] == 2 and g["trap"] == 4
+    assert g["pre"] == 0xCC0003EA
+    assert g["past_preds"] == [(6, "rel-2")]
+    # and a pair with no trap: fallthrough post
+    words2 = [0x7C408001, 0x88000000, 0xCC800000]
+    g2 = hr.wait_gadgets(words2)[0]
+    assert g2["trap"] is None and g2["post"] == 0xCC800000
+
+
+def test_branch_base_pc_plus_one():
+    hr = load()
+    # abs jumps are direct; rel applies to the address after the instruction
+    words = [0x00000000] * 10
+    words[3] = 0x97C0FFFA                       # rel-6 at 3 -> 3+1-6 = -2 (off image)
+    words[8] = 0x80000002                       # abs -> 2
+    assert hr.predecessors(words, 2) == [(8, "abs")]
+    words[8] = 0x00000000
+    words[7] = 0x97C0FFF8                       # rel-8 at 7 -> 7+1-8 = 0
+    assert hr.predecessors(words, 0) == [(7, "rel-8")]
+
+
+def test_me_idle_wait_ladder_on_real_firmware():
+    """The campaign anchor: the ME's one self-trap at 1831 with the four-site
+    release ladder landing at 1832, and the PFP idle-pair release at 6."""
+    import pathlib
+    fw = pathlib.Path("/usr/lib/firmware/amdgpu/hawaii_me.bin.zst")
+    if not fw.exists():
+        import pytest
+        pytest.skip("firmware not installed")
+    hr = load()
+    _, words = hr.load_firmware(fw)
+    traps = [g for g in hr.wait_gadgets(words) if g["trap"] is not None]
+    assert [g["pair"] for g in traps] == [1826]
+    ladder = traps[0]
+    assert ladder["trap"] == 1831
+    # the release ladder lands on the first word past the trap, 1832
+    assert [p for p, _ in ladder["past_preds"]] == [640, 1858, 1862, 1866]
+    pfw = pathlib.Path("/usr/lib/firmware/amdgpu/hawaii_pfp.bin.zst")
+    _, pwords = hr.load_firmware(pfw)
+    first = hr.wait_gadgets(pwords)[0]
+    assert first["pair"] == 2 and first["trap"] == 4
+    # the campaign's asymmetry finding: the PFP idle trap has no branch-out.
+    # Under either branch base, no branch lands on the trap itself (besides
+    # the self-jump) nor on the words past it (5 and 6)
+    assert hr.predecessors(pwords, 4) == [(4, "abs")]
+    assert hr.predecessors(pwords, 5) == []
+    assert hr.predecessors(pwords, 6) == []
